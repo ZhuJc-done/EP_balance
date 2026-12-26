@@ -777,7 +777,7 @@ void fast_solve_cuda(
       q.sizes() == torch::IntArrayRef({num_ranks, num_experts, num_ranks}),
       "q shape mismatch");
   TORCH_CHECK(num_slots > 0, "num_slots must be positive");
-  TORCH_CHECK(max_stage2_iterations > 0, "max_stage2_iterations must be positive");
+  TORCH_CHECK(max_stage2_iterations >= 0, "max_stage2_iterations must be non-negative");
   TORCH_CHECK(
       stage2_stagnation_patience > 0,
       "stage2_stagnation_patience must be positive");
@@ -821,21 +821,67 @@ void fast_solve_cuda(
       num_experts,
       quota_floor);
 
-  int stage2_threads = 32;
-  const int stage2_width = std::max(num_ranks, std::min(num_experts, 1024));
-  while (stage2_threads < stage2_width) {
-    stage2_threads <<= 1;
-  }
-  const bool use_stagnation_probe =
-      stage2_patience_all_scales &&
-      max_stage2_iterations > stage2_stagnation_patience + 1;
-  if (use_stagnation_probe) {
-    initialize_stage2_control_kernel<<<1, 1, 0, stream>>>(
-        rank_load.data_ptr<int64_t>(),
-        stage2_control.data_ptr<int64_t>(),
-        num_ranks);
-    const auto launch_stage2_probe = [&](int iterations) {
-      parallel_stage2_kernel<true><<<
+  if (max_stage2_iterations > 0) {
+    int stage2_threads = 32;
+    const int stage2_width = std::max(num_ranks, std::min(num_experts, 1024));
+    while (stage2_threads < stage2_width) {
+      stage2_threads <<= 1;
+    }
+    const bool use_stagnation_probe =
+        stage2_patience_all_scales &&
+        max_stage2_iterations > stage2_stagnation_patience + 1;
+    if (use_stagnation_probe) {
+      initialize_stage2_control_kernel<<<1, 1, 0, stream>>>(
+          rank_load.data_ptr<int64_t>(),
+          stage2_control.data_ptr<int64_t>(),
+          num_ranks);
+      const auto launch_stage2_probe = [&](int iterations) {
+        parallel_stage2_kernel<true><<<
+            static_cast<int>(num_domains),
+            stage2_threads,
+            0,
+            stream>>>(
+            x.data_ptr<int8_t>(),
+            cost.data_ptr<int64_t>(),
+            dom.data_ptr<int64_t>(),
+            q.data_ptr<int64_t>(),
+            expert_rank_load.data_ptr<int64_t>(),
+            slot_used.data_ptr<int64_t>(),
+            rank_load.data_ptr<int64_t>(),
+            stuck.data_ptr<uint8_t>(),
+            stage2_control.data_ptr<int64_t>(),
+            num_ranks,
+            num_experts,
+            num_slots,
+            iterations,
+            static_cast<int>(stage2_stagnation_patience),
+            quota_floor);
+      };
+
+      // The first repair round can sharply reduce theta after Update Routing, so it
+      // establishes the baseline and does not count as a stagnant round.
+      launch_stage2_probe(1);
+      int64_t remaining_iterations = max_stage2_iterations - 1;
+      initialize_stage2_control_kernel<<<1, 1, 0, stream>>>(
+          rank_load.data_ptr<int64_t>(),
+          stage2_control.data_ptr<int64_t>(),
+          num_ranks);
+      const int probe_iterations = static_cast<int>(std::min<int64_t>(
+          stage2_stagnation_patience,
+          remaining_iterations));
+      launch_stage2_probe(probe_iterations);
+      remaining_iterations -= probe_iterations;
+      if (remaining_iterations > 0) {
+        update_stage2_control_kernel<<<1, 1, 0, stream>>>(
+            rank_load.data_ptr<int64_t>(),
+            stage2_control.data_ptr<int64_t>(),
+            num_ranks,
+            probe_iterations,
+            static_cast<int>(stage2_stagnation_patience));
+        launch_stage2_probe(static_cast<int>(remaining_iterations));
+      }
+    } else {
+      parallel_stage2_kernel<false><<<
           static_cast<int>(num_domains),
           stage2_threads,
           0,
@@ -852,54 +898,10 @@ void fast_solve_cuda(
           num_ranks,
           num_experts,
           num_slots,
-          iterations,
+          static_cast<int>(max_stage2_iterations),
           static_cast<int>(stage2_stagnation_patience),
           quota_floor);
-    };
-
-    // The first repair round can sharply reduce theta after Update Routing, so it
-    // establishes the baseline and does not count as a stagnant round.
-    launch_stage2_probe(1);
-    int64_t remaining_iterations = max_stage2_iterations - 1;
-    initialize_stage2_control_kernel<<<1, 1, 0, stream>>>(
-        rank_load.data_ptr<int64_t>(),
-        stage2_control.data_ptr<int64_t>(),
-        num_ranks);
-    const int probe_iterations = static_cast<int>(std::min<int64_t>(
-        stage2_stagnation_patience,
-        remaining_iterations));
-    launch_stage2_probe(probe_iterations);
-    remaining_iterations -= probe_iterations;
-    if (remaining_iterations > 0) {
-      update_stage2_control_kernel<<<1, 1, 0, stream>>>(
-          rank_load.data_ptr<int64_t>(),
-          stage2_control.data_ptr<int64_t>(),
-          num_ranks,
-          probe_iterations,
-          static_cast<int>(stage2_stagnation_patience));
-      launch_stage2_probe(static_cast<int>(remaining_iterations));
     }
-  } else {
-    parallel_stage2_kernel<false><<<
-        static_cast<int>(num_domains),
-        stage2_threads,
-        0,
-        stream>>>(
-        x.data_ptr<int8_t>(),
-        cost.data_ptr<int64_t>(),
-        dom.data_ptr<int64_t>(),
-        q.data_ptr<int64_t>(),
-        expert_rank_load.data_ptr<int64_t>(),
-        slot_used.data_ptr<int64_t>(),
-        rank_load.data_ptr<int64_t>(),
-        stuck.data_ptr<uint8_t>(),
-        stage2_control.data_ptr<int64_t>(),
-        num_ranks,
-        num_experts,
-        num_slots,
-        static_cast<int>(max_stage2_iterations),
-        static_cast<int>(stage2_stagnation_patience),
-        quota_floor);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

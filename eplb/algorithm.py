@@ -227,10 +227,35 @@ def solve(
 
     cuda_inputs = R > 0 and E > 0 and loads.omega.is_cuda
 
-    # The only GPU solver is the compiled CUDA implementation in
-    # ``csrc/fast_solver.cu``. Build/load failures propagate to the caller; there
-    # is no alternate GPU backend or silent CPU fallback for CUDA inputs.
+    # Optional ablation override: EPLB_SOLVER_BACKEND=cpu_cpp | cpu forces a real
+    # synchronous D2H copy of omega, host CPU solve, and H2D copy of (x, q).
     if cuda_inputs:
+        import os
+
+        solver_backend = os.environ.get("EPLB_SOLVER_BACKEND", "gpu").strip().lower()
+        if solver_backend in ("cpu_cpp", "cpp", "cpu-cpp"):
+            from .cpu_cpp_solve import solve_cpu_cpp
+
+            return solve_cpu_cpp(loads, topo, spec, cfg)
+        if solver_backend in ("cpu", "python_cpu", "py_cpu"):
+            cpu_loads = Loads(loads.omega.detach().to("cpu"))
+            cpu_topo = Topology(
+                domain_of_rank=topo.domain_of_rank.detach().to("cpu"),
+                cost=topo.cost.detach().to("cpu"),
+            )
+            cpu_spec = ProblemSpec(
+                main_rank=spec.main_rank.detach().to("cpu"),
+                weight_bytes=spec.weight_bytes.detach().to("cpu"),
+                s_tok=int(spec.s_tok),
+                n_slot=int(spec.n_slot),
+            )
+            cpu_plan = solve(cpu_loads, cpu_topo, cpu_spec, cfg, validate=False)
+            return Plan(
+                x=cpu_plan.x.to(device=device),
+                q=cpu_plan.q.to(device=device),
+                theta=torch.as_tensor(cpu_plan.theta, dtype=torch.int64, device=device),
+            )
+
         from .cuda_solve import solve_cuda
 
         return solve_cuda(loads, topo, spec, cfg)

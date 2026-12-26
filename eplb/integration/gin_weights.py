@@ -285,8 +285,13 @@ class GinWeightReplicator:
             self._gin.init(group)
 
         # Resolve NVLink/LSA domain geometry once at initialization.
+        # EPLB_GIN_HIERARCHICAL=0 forces flat-star GIN (domain_size=1, scratch=(P-1)*home_cap)
+        # for transport/memory ablation while keeping EPLB_GIN_LSA configurable independently.
+        hierarchical = os.environ.get("EPLB_GIN_HIERARCHICAL", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
         lsa_size = 1
-        if self.use_lsa:
+        if self.use_lsa and hierarchical:
             try:
                 props = self._gin.get_comm_properties()
                 lsa_size = max(1, min(int(props.get("lsaSize", 1)), self.world))
@@ -314,6 +319,13 @@ class GinWeightReplicator:
                         for j in range(self.J)]
         for j in range(self.J):
             self.scratch[j].zero_()
+
+    def sym_mem_breakdown(self) -> Tuple[int, int, int]:
+        """Return exact symmetric window bytes ``(home_bytes, slot_bytes, scratch_bytes)``."""
+        home_b = sum(int(t.numel()) * int(t.element_size()) for t in self.home)
+        slot_b = sum(int(t.numel()) * int(t.element_size()) for t in self.slot)
+        scratch_b = sum(int(t.numel()) * int(t.element_size()) for t in self.scratch)
+        return home_b, slot_b, scratch_b
 
     def _log_transport(self) -> None:
         if self.my_rank != 0:

@@ -193,8 +193,30 @@ def model_provider(
             else next(model.parameters()).device
         )
         gpn = p["gpus_per_node"] if ep_size % p["gpus_per_node"] == 0 else ep_size
-        topo = Topology.from_nvlink_rdma(ep_size // gpn, gpn, 1, 8, device=device)
+        flat_topo = os.environ.get("EPLB_FLAT_TOPO", "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        if flat_topo:
+            topo = Topology.from_nvlink_rdma(1, ep_size, 1, 1, device=device)
+        else:
+            topo = Topology.from_nvlink_rdma(ep_size // gpn, gpn, 1, 8, device=device)
+        allow_cross_domain = os.environ.get("EPLB_ALLOW_CROSS_DOMAIN", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        max_stage2_iters = int(os.environ.get("EPLB_MAX_STAGE2_ITERS", "64"))
+        eplb_cfg = EPLBConfig(
+            allow_cross_domain=allow_cross_domain,
+            max_fast_stage2_iters=max_stage2_iters,
+        )
         solver_name = os.environ.get("EPLB_PLAN_SOLVER", "scale")
+        if rank0 and (flat_topo or not allow_cross_domain or max_stage2_iters != 64):
+            print(
+                f"[run_real_moe] EPLB ablation overrides: flat_topo={flat_topo} "
+                f"allow_cross_domain={allow_cross_domain} "
+                f"max_fast_stage2_iters={max_stage2_iters} "
+                f"solver_backend={os.environ.get('EPLB_SOLVER_BACKEND', 'gpu')}",
+                flush=True,
+            )
         spec = build_spec_for_megatron(
             p["num_experts"],
             ep_size,
@@ -257,7 +279,7 @@ def model_provider(
             reb = EPLBRebalancer(
                 topo,
                 spec,
-                EPLBConfig(),
+                eplb_cfg,
                 plan_solver=_plan_solver_from_env(),
                 plan_observer=trace_writer.append if trace_writer else None,
                 ring_size=0,
@@ -267,6 +289,56 @@ def model_provider(
     else:
         raise ValueError(f"unknown EPLB_MODE={mode!r} (expected observe|apply|off)")
     return model
+
+
+def _log_peak_memory_summary() -> None:
+    """Zero-runtime-overhead end-of-run peak GPU memory & GIN symmetric window summary."""
+    if not torch.cuda.is_available():
+        return
+    try:
+        from eplb.integration.eplb_manager import _GIN_REPLICATORS
+
+        home_b = slot_b = scratch_b = 0
+        for rep in _GIN_REPLICATORS.values():
+            hb, sb, scb = rep.sym_mem_breakdown()
+            home_b += hb
+            slot_b += sb
+            scratch_b += scb
+        gin_total_b = home_b + slot_b + scratch_b
+    except Exception:
+        home_b = slot_b = scratch_b = gin_total_b = 0
+
+    max_alloc_b = int(torch.cuda.max_memory_allocated())
+    max_res_b = int(torch.cuda.max_memory_reserved())
+    free_b, total_b = torch.cuda.mem_get_info()
+    cuda_used_b = int(total_b - free_b)
+
+    stats = torch.tensor(
+        [max_alloc_b, max_res_b, cuda_used_b, gin_total_b, home_b, slot_b, scratch_b],
+        dtype=torch.int64,
+        device=torch.device("cuda", torch.cuda.current_device()),
+    )
+    rank0 = True
+    if torch.distributed.is_initialized():
+        rank0 = torch.distributed.get_rank() == 0
+        try:
+            torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.MAX)
+        except Exception:
+            pass
+    if rank0:
+        gib = float(1024 ** 3)
+        mib = float(1024 ** 2)
+        s = [int(v) for v in stats.cpu().tolist()]
+        print(
+            f"[eplb-mem] max_alloc_gib={s[0]/gib:.3f} "
+            f"max_reserved_gib={s[1]/gib:.3f} "
+            f"cuda_used_gib={s[2]/gib:.3f} "
+            f"gin_sym_gib={s[3]/gib:.3f} "
+            f"gin_home_mib={s[4]/mib:.2f} "
+            f"gin_slot_mib={s[5]/mib:.2f} "
+            f"gin_scratch_mib={s[6]/mib:.2f}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
@@ -285,12 +357,15 @@ if __name__ == "__main__":
     model_cfg = pg.gpt_config_from_args(args)
     full_config = pg.pretrain_cfg_container_from_args(args, model_cfg)
 
-    pretrain_fn(
-        full_config,
-        pg.train_valid_test_datasets_provider,
-        model_provider,
-        ModelType.encoder_or_decoder,
-        pg.forward_step,
-        store=store,
-        get_embedding_ranks=pg.get_embedding_ranks,
-    )
+    try:
+        pretrain_fn(
+            full_config,
+            pg.train_valid_test_datasets_provider,
+            model_provider,
+            ModelType.encoder_or_decoder,
+            pg.forward_step,
+            store=store,
+            get_embedding_ranks=pg.get_embedding_ranks,
+        )
+    finally:
+        _log_peak_memory_summary()

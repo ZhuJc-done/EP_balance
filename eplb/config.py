@@ -29,12 +29,13 @@ class EPLBConfig:
             "eta_milli",
             "u_min",
             "max_stage2_iters",
-            "max_fast_stage2_iters",
             "stage2_stagnation_patience",
             "theta_bisect_iters",
         ):
             if int(getattr(self, name)) <= 0:
                 raise ValueError(f"EPLBConfig.{name} must be a positive integer")
+        if int(self.max_fast_stage2_iters) < 0:
+            raise ValueError("EPLBConfig.max_fast_stage2_iters must be non-negative")
 
     @property
     def eta(self) -> float:
