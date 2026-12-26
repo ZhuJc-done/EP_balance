@@ -12,6 +12,84 @@ This directory provides a common benchmark harness for:
   Algorithms 1-2), a vExpert-based Expand/Shrink greedy.
 - `lplb`: an adapter around the official compiled LPLB `Planner`.
 
+## Use a baseline inside training
+
+`EPLB_PLAN_SOLVER` selects the planner in `apply` mode. The expert
+materializer, GIN weight pull/gradient reduction, DeepEP token transport, and
+grouped-GEMM pipeline remain unchanged:
+
+```bash
+# scale (default) | fastermoe | deepseek | flexmoe | lplb
+EPLB_MODE=apply \
+EPLB_PLAN_SOLVER=fastermoe \
+EPLB_N_SLOT=10 \
+  bash scripts/run_real_moe.sh
+```
+
+The training adapter converts each policy to the common
+`Plan(x[E,R], q[R,E,R], theta)` contract:
+
+- FasterMoE keeps its original semantics: a shadowed expert's tokens execute
+  on their source EP rank.
+- DeepSeek EPLB keeps its hierarchical replica-count/placement preference, but
+  pins every optimizer-owned main expert and projects duplicate same-rank
+  physical slots to a binary placement.
+- FlexMoE keeps its vExpert-count decision, then applies the same main-fixed
+  binary projection.
+- LPLB keeps main experts fixed, selects hot local experts for its configured
+  redundancy graph, and converts the official LP split ratios into integer,
+  token-conserving quotas.
+
+`EPLB_N_SLOT` has the runtime meaning used by Scale-EPLB: **total** physical
+slots per rank, including mains. The adapters subtract
+`num_experts / EP` before calling baseline APIs, whose standalone CLI uses an
+additional-replica-slot count.
+
+Optional policy knobs are:
+
+```bash
+EPLB_FASTERMOE_BW_NET=6.25e9
+EPLB_FASTERMOE_BW_MM=11.5e12
+EPLB_DEEPSEEK_NUM_GROUPS=8
+EPLB_FLEXMOE_THRESHOLD=1.2
+EPLB_LPLB_ROOT=/home/tiger/LPLB
+EPLB_LPLB_TOPOLOGY=auto   # auto | cube | ring
+```
+
+The vendored FasterMoE, DeepSeek, and FlexMoE reference policies execute their
+decision logic on CPU, including the required CUDA-to-host load transfer. Their
+cost is intentionally included in the existing `solve` profile region. LPLB
+requires its separately compiled CUDA package.
+
+### Size the receive budget from the plan, not from a constant
+
+Use `EPLB_MAX_RECV_ROWS=auto` for every baseline:
+
+```bash
+EPLB_MODE=apply EPLB_PLAN_SOLVER=fastermoe EPLB_MAX_RECV_ROWS=auto \
+  bash scripts/run_real_moe.sh
+```
+
+A numeric `EPLB_MAX_RECV_ROWS` is an *assertion* about the plan's `theta`, which
+is solved online from the live routing and checked on device. Scale-EPLB's solver
+minimises `theta` and can split one expert's tokens across replicas, so a margin
+over the balanced receipt `tokens_per_rank * topk / EPLB_CHUNKS` holds by
+construction. No baseline offers that guarantee, and FasterMoE cannot even
+approach it: its shadow decision is all-ranks-or-main-rank, so an unshadowed hot
+expert routes its entire load to one rank and `theta` has no bound below "every
+row in the system". Carrying a value calibrated for `scale` over to a baseline
+trips the assert on the first forward, and the traceback surfaces at the next
+sync point — usually `torch._grouped_mm` — rather than at the overflow.
+
+Leaving the budget unset avoids the assert but sizes every expert tensor at the
+transport worst case `EP * max_tokens_per_rank`, which is `EP` times the balanced
+receipt regardless of solver.
+
+`auto` instead reads this rank's receipt off `q[:, :, rank]` each micro-batch, so
+memory tracks the imbalance a policy actually left behind. It costs one D2H sync
+per layer and therefore forfeits the zero-sync contract — which is why it is a
+baseline-only setting. Do not report Scale-EPLB throughput measured under it.
+
 ## Run
 
 ```bash

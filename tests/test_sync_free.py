@@ -223,6 +223,118 @@ def test_sync_free_two_chunk_backward_issue_order():
     mp.spawn(_worker, args=(6027, False, True, 2, True, []), nprocs=W, join=True)
 
 
+def test_expert_grad_callback_runs_after_upstream_token_backward():
+    """Deferred expert accumulation must follow the complete token backward."""
+    from eplb.integration.manual_block import _queue_parameter_grads
+
+    order = []
+
+    class UpstreamTokenPath(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, grad):
+            order.append("upstream")
+            return grad
+
+    class ExpertNode(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, trigger):
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, grad):
+            order.append("expert")
+            _queue_parameter_grads((weight,), (torch.ones(()),), None, None)
+            return grad, None
+
+    token = torch.ones((), requires_grad=True)
+    weight = torch.ones((), requires_grad=True)
+    trigger = torch.empty((), requires_grad=True)
+    expanded = weight.expand_as(weight)
+    grad_acc = expanded.grad_fn.next_functions[0][0]
+    grad_acc.register_hook(lambda *unused: order.append("ddp_post"))
+    weight.register_hook(lambda grad: (order.append("expert_leaf"), grad)[1])
+
+    ExpertNode.apply(UpstreamTokenPath.apply(token), trigger).backward()
+
+    assert order == ["expert", "upstream", "expert_leaf", "ddp_post"]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not hasattr(torch.cuda, "_sleep"),
+    reason="needs CUDA event timing and torch.cuda._sleep",
+)
+def test_deferred_expert_grad_wait_overlaps_upstream_cuda_backward():
+    """The end callback protects the expert grad without blocking the token branch."""
+    from eplb.integration.manual_block import _queue_parameter_grads
+    from eplb.integration.overlap import _weight_stream
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    weight_stream = _weight_stream(device)
+    weight = torch.nn.Parameter(torch.ones((), device=device))
+    weight.main_grad = torch.zeros_like(weight)
+    expanded = weight.expand_as(weight)
+    grad_acc = expanded.grad_fn.next_functions[0][0]
+
+    def megatron_post_hook(*unused):
+        assert weight.grad is not None
+        weight.main_grad.add_(weight.grad)
+        weight.grad = None
+
+    grad_acc.register_hook(megatron_post_hook)
+    events = {}
+
+    class UpstreamTokenPath(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, grad):
+            marker = torch.cuda.Event(enable_timing=True)
+            marker.record(torch.cuda.current_stream(device))
+            events["upstream"] = marker
+            return grad
+
+    class AsyncExpertNode(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, trigger):
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, grad):
+            compute = torch.cuda.current_stream(device)
+            launch = torch.cuda.Event(enable_timing=True)
+            done = torch.cuda.Event(enable_timing=True)
+            launch.record(compute)
+            with torch.cuda.stream(weight_stream):
+                weight_stream.wait_event(launch)
+                torch.cuda._sleep(20_000_000)
+                grad_weight = torch.ones((), device=device)
+                done.record(weight_stream)
+            _queue_parameter_grads((weight,), (grad_weight,), done, compute)
+            events["launch"], events["done"] = launch, done
+            return grad, None
+
+    token = torch.ones((), device=device, requires_grad=True)
+    trigger = torch.empty((), device=device, requires_grad=True)
+    output = AsyncExpertNode.apply(UpstreamTokenPath.apply(token), trigger)
+    output.backward()
+    torch.cuda.synchronize(device)
+
+    reduce_ms = events["launch"].elapsed_time(events["done"])
+    upstream_ms = events["launch"].elapsed_time(events["upstream"])
+    assert upstream_ms + 0.5 < reduce_ms, (
+        f"upstream backward did not overlap the async expert grad: "
+        f"upstream={upstream_ms:.3f}ms reduce={reduce_ms:.3f}ms"
+    )
+    assert weight.grad is None
+    assert torch.equal(weight.main_grad, torch.ones_like(weight))
+
+
 def test_sync_free_two_chunk_overlap_autograd_matches_reference():
     """Same configuration with EPLB_MANUAL_BWD=0, i.e. autograd ordering the backward instead.
 
@@ -342,6 +454,8 @@ def test_eplb_megatron_forward_adds_shared_expert_output(monkeypatch):
             "adapter": object(),
             "rematerialize": False,
             "overlap": False,
+            "max_recv_rows": None,
+            "recv_rows_auto": False,
         },
     )
     monkeypatch.setattr(binding, "sync_free_moe_forward", fake_sync_free_moe_forward)
@@ -431,8 +545,9 @@ def test_elastic_adapter_configuration_is_strict(monkeypatch):
     import sys
     import types
 
-    from eplb.integration.grouped_mlp import ragged_available
-    from eplb.integration.megatron_moe import _make_adapter
+    import eplb.integration.megatron_moe as megatron_moe
+
+    _make_adapter = megatron_moe._make_adapter
 
     fake_deep_ep = types.ModuleType("deep_ep")
     fake_deep_ep.ElasticBuffer = object
@@ -440,21 +555,18 @@ def test_elastic_adapter_configuration_is_strict(monkeypatch):
     monkeypatch.setitem(sys.modules, "deep_ep", fake_deep_ep)
     monkeypatch.setenv("EPLB_ADAPTER", "deepep")
     for key in (
-        "EPLB_CAP", "EPLB_WEIGHT_COMM", "EPLB_GIN_FENCE", "EPLB_PROFILE",
+        "EPLB_WEIGHT_COMM", "EPLB_GIN_FENCE", "EPLB_PROFILE",
         "EPLB_DEBUG_TIMING", "PROFILE_TRACE", "EPLB_DEEPEP_ALLOW_MNNVL",
     ):
         monkeypatch.delenv(key, raising=False)
 
-    # A cap is only mandatory for the padded expert path; the ragged one sizes itself on device.
+    # Production Elastic execution is intentionally SM90 ragged-only.
     monkeypatch.setenv("EPLB_GROUPED_GEMM", "0")
-    with pytest.raises(ValueError, match="EPLB_CAP"):
+    with pytest.raises(ValueError, match="SM90"):
         _make_adapter()
     monkeypatch.delenv("EPLB_GROUPED_GEMM")
-    if ragged_available():
-        with pytest.raises(ValueError, match="WEIGHT_COMM"):
-            _make_adapter()   # no EPLB_CAP set, and none needed
+    monkeypatch.setattr(megatron_moe, "ragged_available", lambda: True)
 
-    monkeypatch.setenv("EPLB_CAP", "16")
     with pytest.raises(ValueError, match="WEIGHT_COMM"):
         _make_adapter()
     monkeypatch.setenv("EPLB_WEIGHT_COMM", "gin")
@@ -550,7 +662,7 @@ def test_elastic_dispatch_uses_synthetic_experts_padding_and_no_sync(monkeypatch
     cached = [c for c in calls if c[0] == "dispatch" and c[3] is not None]
     assert cached and cached[0][1]["do_cpu_sync"] is False
     assert cached[0][1]["do_expand"] is False
-    with pytest.raises(RuntimeError, match="EPLB_CAP"):
+    with pytest.raises(RuntimeError, match="padded expert capacity"):
         adapter.dispatch_chunk(
             payload.detach(), torch.tensor([3]), torch.tensor([3]), adapter._group, tag=8,
             route_idx=routes, n_slot=2, cap=1,
@@ -674,3 +786,102 @@ def test_elastic_padded_layout_matches_reference(monkeypatch, chunks, overlap, m
         assert torch.allclose(w0[expert].grad, rw0[expert].grad, atol=2e-2, rtol=2e-2)
         assert torch.allclose(w1[expert].grad, rw1[expert].grad, atol=2e-2, rtol=2e-2)
     manager._ELASTIC_BUFFERS.clear()
+
+
+def test_max_recv_rows_env_has_three_forms(monkeypatch):
+    """The budget is either a static assertion, the transport's worst case, or the plan itself."""
+    from eplb.integration.megatron_moe import _env_max_recv_rows, _env_recv_rows_auto
+
+    for unset in ("", "0"):
+        if unset:
+            monkeypatch.setenv("EPLB_MAX_RECV_ROWS", unset)
+        else:
+            monkeypatch.delenv("EPLB_MAX_RECV_ROWS", raising=False)
+        assert _env_max_recv_rows() is None, "unset/0 must keep the transport's worst-case rows"
+        assert not _env_recv_rows_auto()
+
+    monkeypatch.setenv("EPLB_MAX_RECV_ROWS", "65536")
+    assert _env_max_recv_rows() == 65536
+    assert not _env_recv_rows_auto()
+
+    monkeypatch.setenv("EPLB_MAX_RECV_ROWS", "AUTO")
+    assert _env_recv_rows_auto(), "auto is case-insensitive"
+    assert _env_max_recv_rows() is None, "auto is resolved per micro-batch, not from the env"
+
+    monkeypatch.setenv("EPLB_MAX_RECV_ROWS", "-1")
+    with pytest.raises(ValueError, match="non-negative"):
+        _env_max_recv_rows()
+
+    monkeypatch.setenv("EPLB_MAX_RECV_ROWS", "plenty")
+    with pytest.raises(ValueError, match="auto"):
+        _env_max_recv_rows()
+
+
+def test_recv_rows_from_plan_is_this_rank_receipt():
+    """``auto`` sizes from ``q``, so the receipts partition the units and peak at ``theta``."""
+    from eplb.integration.megatron_moe import _recv_rows_from_plan
+
+    # one expert far hotter than the rest, so the solver has to replicate and the receipts differ
+    omega = torch.full((W, E), 2, dtype=torch.int64)
+    omega[:, 0] = 40
+    spec = ProblemSpec(
+        E,
+        torch.arange(E, dtype=torch.int64) // (E // W),
+        torch.full((E,), 1024, dtype=torch.int64),
+        H * 2,
+        2,
+    )
+    plan = solve(Loads(omega), Topology.from_nvlink_rdma(1, W), spec, EPLBConfig())
+
+    receipts = [_recv_rows_from_plan(plan, rank) for rank in range(W)]
+    assert sum(receipts) == int(omega.sum()), "every routed unit is received exactly once"
+    assert max(receipts) == int(plan.theta), "theta is the busiest rank's receipt"
+    assert max(receipts) < int(omega.sum()), "a replicated hot expert must not land on one rank"
+
+
+def test_forward_sizes_the_budget_from_the_plan_under_auto(monkeypatch):
+    """``auto`` must reach the dispatcher as this rank's receipt, not as the env's static value."""
+    from types import SimpleNamespace
+
+    import eplb.integration.megatron_moe as binding
+    from eplb.plan import Plan
+
+    # rank 0 is sent 5 units for expert 0 and 7 for expert 1; rank 1 receives nothing here
+    q = torch.zeros((2, 2, 2), dtype=torch.int64)
+    q[0, 0, 0], q[1, 1, 0] = 5, 7
+    plan = Plan(x=torch.eye(2, dtype=torch.int8), q=q, theta=12)
+
+    seen = {}
+
+    def fake_sync_free_moe_forward(**kwargs):
+        seen["max_recv_rows"] = kwargs["max_recv_rows"]
+        return kwargs["tokens"]
+
+    def local_expert():
+        return SimpleNamespace(
+            linear_fc1=SimpleNamespace(weight=torch.empty(4, 3)),
+            linear_fc2=SimpleNamespace(weight=torch.empty(3, 2)),
+        )
+
+    layer = SimpleNamespace(
+        config=SimpleNamespace(moe_router_topk=1),
+        router=lambda x: (x.new_tensor([[1.0, 0.0], [0.0, 1.0]]),
+                          x.new_tensor([[1.0, 0.0], [0.0, 1.0]]).bool()),
+        experts=SimpleNamespace(local_experts=[local_expert(), local_expert()]),
+        use_shared_expert=False,
+        _eplb={
+            "reb": SimpleNamespace(
+                spec=SimpleNamespace(num_experts=2),
+                rebalance=lambda local_row, layer_id, mb, group: SimpleNamespace(plan=plan),
+            ),
+            "group": None, "layer_id": 0, "mb": 0, "gated": True,
+            "act": torch.nn.functional.silu, "batched_mlp_fn": None,
+            "adapter": object(), "rematerialize": False, "overlap": False,
+            "max_recv_rows": 65536, "recv_rows_auto": True,
+        },
+    )
+    monkeypatch.setattr(binding, "sync_free_moe_forward", fake_sync_free_moe_forward)
+    monkeypatch.setattr(binding.profiling, "enabled", lambda: False)
+
+    binding.eplb_moe_forward(layer, torch.randn(2, 1, 3))
+    assert seen["max_recv_rows"] == 12, "auto must override the static value with the plan's receipt"

@@ -36,6 +36,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.distributed as dist
 
+from . import profiling
+
 
 def gin_enabled() -> bool:
     """Whether the GIN weight-replication backend is selected (``EPLB_WEIGHT_COMM=gin``)."""
@@ -413,13 +415,18 @@ class GinReplicaTransport:
         self.has_remote_dom = sched["has_remote_dom"]
         self.my_slot_of_e = sched["my_slot_of_e"]
         self._remote_payload_bytes = None
+        self._remote_replica_count = None
 
-    def remote_payload_bytes(self):
-        """Logical inter-node RDMA bytes transferred by one pull/push under leader relay."""
-        if self._remote_payload_bytes is None:
+    def remote_payload_bytes(self, tensor_index: int | None = None):
+        """Logical bytes transferred by one pull/push under leader relay."""
+        if self._remote_replica_count is None:
             inter_slots = self.is_remote_leader.to(torch.int64).sum()
             intra_slots = (self.is_home_dom_replica | self.is_remote_follower).to(torch.int64).sum()
-            self._remote_payload_bytes = (inter_slots + intra_slots) * sum(self.r.wb)
+            self._remote_replica_count = inter_slots + intra_slots
+        if tensor_index is not None:
+            return self._remote_replica_count * self.r.wb[int(tensor_index)]
+        if self._remote_payload_bytes is None:
+            self._remote_payload_bytes = self._remote_replica_count * sum(self.r.wb)
         return self._remote_payload_bytes
 
     @staticmethod
@@ -447,11 +454,20 @@ class GinReplicaTransport:
             # Phase F1: remote leaders pull 1 copy over same-rail RDMA; home-domain replicas pull
             # over NVLink; local main slots are gathered directly into r.slot[j] (no w_eff copy).
             for j in range(J):
-                r._gin.get_batched(
-                    r.home[j], r.slot[j],
-                    self.f1_src_slot * wb[j], r.slot_off[j], r.nbytes_const[j],
-                    self.f1_peers, blocks_per_desc=r.grid, use_lsa=r.use_lsa,
-                )
+                with profiling.record(
+                    "apply/weight_get_wire",
+                    time_it=True,
+                    device=r.device,
+                    stream=cs,
+                    payload_bytes=(
+                        self.remote_payload_bytes(j) if profiling.enabled() else 0
+                    ),
+                ):
+                    r._gin.get_batched(
+                        r.home[j], r.slot[j],
+                        self.f1_src_slot * wb[j], r.slot_off[j], r.nbytes_const[j],
+                        self.f1_peers, blocks_per_desc=r.grid, use_lsa=r.use_lsa,
+                    )
                 if r.home_cap > 0:
                     home_rows = r.home[j].narrow(0, 0, r.home_cap * wb[j]).view(r.home_cap, wb[j])
                     local_src = home_rows.index_select(0, self.f1_src_slot)
@@ -462,11 +478,18 @@ class GinReplicaTransport:
             # Phase F2: intra-node NVLink fan-out from remote domain leader's slot -> follower's slot.
             if r.remote_domains > 0 and r.domain_size > 1:
                 for j in range(J):
-                    r._gin.get_batched(
-                        r.slot[j], r.slot[j],
-                        self.f2_src_slot * wb[j], r.slot_off[j], r.nbytes_const[j],
-                        self.f2_peers, blocks_per_desc=r.grid, use_lsa=r.use_lsa,
-                    )
+                    with profiling.record(
+                        "apply/weight_get_wire",
+                        time_it=True,
+                        device=r.device,
+                        stream=cs,
+                        payload_bytes=0,
+                    ):
+                        r._gin.get_batched(
+                            r.slot[j], r.slot[j],
+                            self.f2_src_slot * wb[j], r.slot_off[j], r.nbytes_const[j],
+                            self.f2_peers, blocks_per_desc=r.grid, use_lsa=r.use_lsa,
+                        )
                 r.fence(2)  # Phase F2 complete before backward may reuse leaders' slots
 
             for j in range(J):
@@ -515,24 +538,38 @@ class GinReplicaTransport:
         # Phase B1: single-writer intra-node NVLink pull-reduce into leaders' r.slot[j].
         if r.domain_size > 1:
             for j in range(J):
-                r._gin.lsa_reduce_add_batched(
-                    r.slot[j], r.slot[j],
-                    r.slot_off[j], r.nbytes_const[j],
-                    self.b1_peer_ranks, self.b1_peer_slots * wb[j],
-                    dtype=dtype,
-                    k=nb,
-                    max_peers=r.domain_size,
-                    blocks_per_desc=r.grid,
-                )
+                with profiling.record(
+                    "apply/grad_put_wire",
+                    time_it=True,
+                    device=device,
+                    payload_bytes=0,
+                ):
+                    r._gin.lsa_reduce_add_batched(
+                        r.slot[j], r.slot[j],
+                        r.slot_off[j], r.nbytes_const[j],
+                        self.b1_peer_ranks, self.b1_peer_slots * wb[j],
+                        dtype=dtype,
+                        k=nb,
+                        max_peers=r.domain_size,
+                        blocks_per_desc=r.grid,
+                    )
 
         # Phase B2: only remote-domain leaders push 1 aggregated grad per remote domain to scratch.
         if r.remote_domains > 0:
             for j in range(J):
-                r._gin.put_batched(
-                    r.slot[j], r.scratch[j],
-                    r.slot_off[j], self.b2_dst_row * wb[j], r.nbytes_const[j],
-                    self.b2_peers, blocks_per_desc=r.grid, use_lsa=r.use_lsa,
-                )
+                with profiling.record(
+                    "apply/grad_put_wire",
+                    time_it=True,
+                    device=device,
+                    payload_bytes=(
+                        self.remote_payload_bytes(j) if profiling.enabled() else 0
+                    ),
+                ):
+                    r._gin.put_batched(
+                        r.slot[j], r.scratch[j],
+                        r.slot_off[j], self.b2_dst_row * wb[j], r.nbytes_const[j],
+                        self.b2_peers, blocks_per_desc=r.grid, use_lsa=r.use_lsa,
+                    )
 
         # Orders (1) all Phase B2 puts before local accumulation, and
         #        (2) all Phase B1 peer slot reads before next layer recycles r.slot[j].
