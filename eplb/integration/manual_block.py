@@ -276,20 +276,23 @@ class _ManualExpertPipeline(torch.autograd.Function):
                     _rec(gy[k], ms)
                     comb_evt[k] = _event(on_cuda, cs)
 
-        # 3. per-chunk expert backward, Dgrad before Wgrad. Dgrad is the only half anything waits on --
-        #    it produces grad_x, which the token channel needs -- so it runs first and dispatch^-1(k)
-        #    goes out the moment it lands. The Wgrads feed only the parameter reduction, so they run
-        #    afterwards, under that dispatch^-1. Ordering them the other way (Wgrad first, which does
-        #    not need the weight and so cushions a late pull) buys nothing once the pull is prefetched
-        #    at the block output, and it delays every dispatch^-1 by a Wgrad.
+        # 3. Two-phase expert backward: Dgrad for ALL chunks (c1 -> c2), then Wgrad for ALL chunks
+        #    (c1 -> c2).
         #
-        # The Wgrads are produced straight into *parameter* layout. Under Megatron's [out, in] weights
-        # the natural product comes out transposed, and the transport has to stage a contiguous copy
-        # before it can reinterpret the bytes -- a full [n_slot x |W_e|] copy per direction per layer.
-        # Swapping the operands gives the same numbers ((A^T B)^T == B^T A) already contiguous.
+        #    Why Dgrad-all before Wgrad-all:
+        #      (a) Only Dgrad reads the replica weights in r.slot; completing Dgrad for every chunk
+        #          terminates all weight reads cleanly so r.slot can be read zero-copy (no separate
+        #          w1_eff / w2_eff staging copy) and immediately reused for Wgrad afterwards.
+        #      (b) Launching Dgrad c2 before Wgrad c1 lets dispatch^-1(c2) (backward combine) start
+        #          one full Wgrad earlier, so BOTH Wgrad c1 and Wgrad c2 overlap behind Comb c1 + c2
+        #          and eliminate the trailing compute-stream idle bubble.
+        #
+        #    The Wgrads are produced straight into *parameter* layout by swapping operands
+        #    ((A^T B)^T == B^T A), avoiding an extra transpose copy before gradient reduction.
         transpose_w = meta["transpose_w"]
-        gw1 = gw2 = None
+        w1_eff = w2_eff = None
         grad_pl: List[Optional[torch.Tensor]] = [None] * nc
+        wgrad_inputs: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
         for k in range(nc):
             if on_cuda:
                 ms.wait_event(comb_evt[k])
@@ -305,8 +308,9 @@ class _ManualExpertPipeline(torch.autograd.Function):
                 g_ext.index_add_(0, flat, gy[k].index_select(0, order))
                 g = g_ext[:overflow].view(n_slot, cap, H)
 
-            # --- Dgrad chain: needs the replica weights, so this is where a late pull would stall ---
-            w1_eff, w2_eff = lease.wait()
+            # --- Phase A: Dgrad chain (only phase reading replica weights in r.slot) ---
+            if k == 0:
+                w1_eff, w2_eff = lease.wait()
             grad_a = ragged_mm(g, w2_eff.transpose(1, 2), offs)
             with torch.enable_grad():
                 hp = h_pre.detach().requires_grad_(True)
@@ -333,13 +337,21 @@ class _ManualExpertPipeline(torch.autograd.Function):
                 if on_cuda:
                     _rec(grad_pl[k], ms)
 
-            # --- Wgrads: nothing downstream waits on them, so they run under dispatch^-1(k) ---
-            a = a_g.detach()                            # the activation the Dgrad chain already built
+            # Stash weight-free inputs for Phase B Wgrad
+            wgrad_inputs.append((x, g, a_g.detach(), grad_h_pre, offs))
+
+        # All chunks' Dgrads are finished; drop zero-copy weight views before Wgrad / slot reuse.
+        w1_eff = w2_eff = None
+
+        # --- Phase B: Wgrads (weight-free; run under Comb c1 + Comb c2) ---
+        gw1 = gw2 = None
+        for x, g, a, grad_h_pre, offs in wgrad_inputs:
             g2 = ragged_mm_tn(g, a, offs) if transpose_w else ragged_mm_tn(a, g, offs)
             gw2 = g2 if gw2 is None else gw2.add_(g2)   # matmul output, unaliased -> safe in place
             g1 = ragged_mm_tn(grad_h_pre, x, offs) if transpose_w \
                 else ragged_mm_tn(x, grad_h_pre, offs)
             gw1 = g1 if gw1 is None else gw1.add_(g1)
+        wgrad_inputs.clear()
 
         # 4. every chunk's Wgrad is in -> reduce to main(e), on the weight stream and behind the last
         #    dispatch^-1, which is still draining. Nothing in this layer's backward waits on it.

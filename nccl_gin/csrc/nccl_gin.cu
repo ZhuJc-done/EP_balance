@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <nccl.h>
 #include <nccl_device.h>
@@ -811,6 +813,109 @@ __global__ void GinPutBatchedKernel(ncclWindow_t srcWin, size_t srcBase,
 }
 
 // ---------------------------------------------------------------------------
+// Single-writer intra-node NVLink pull-reduce (LSA FP32 accumulation)
+//
+// Each descriptor k owns one local destination slot on this rank (either a
+// remote-domain leader's replica slot or a home-domain main rank's local slot).
+// It reads up to `maxPeers` same-node follower slots via ncclGetPeerPointer
+// (read-only over NVLink), accumulates into FP32 registers, and writes back
+// once to the local destination slot. Because each destination slot has a
+// single writer (its owning rank) and follower slots are strictly read-only,
+// this performs zero-extra-memory intra-node reduction with no write races
+// and no cross-GPU atomics.
+// ---------------------------------------------------------------------------
+static constexpr int MAX_LSA_REDUCE_PEERS = 16;
+
+template <typename T>
+__device__ __forceinline__ float lsa_load_f32(T v);
+
+template <>
+__device__ __forceinline__ float lsa_load_f32<float>(float v) { return v; }
+
+template <>
+__device__ __forceinline__ float lsa_load_f32<__nv_bfloat16>(__nv_bfloat16 v) {
+  return __bfloat162float(v);
+}
+
+template <>
+__device__ __forceinline__ float lsa_load_f32<__half>(__half v) {
+  return __half2float(v);
+}
+
+template <typename T>
+__device__ __forceinline__ T lsa_store_from_f32(float v);
+
+template <>
+__device__ __forceinline__ float lsa_store_from_f32<float>(float v) { return v; }
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 lsa_store_from_f32<__nv_bfloat16>(float v) {
+  return __float2bfloat16(v);
+}
+
+template <>
+__device__ __forceinline__ __half lsa_store_from_f32<__half>(float v) {
+  return __float2half(v);
+}
+
+__device__ __forceinline__ void block_subrange_elem(
+    size_t totalElems, size_t* elemOff, size_t* elemCount) {
+  const size_t nsub = gridDim.y, sub = blockIdx.y;
+  const size_t chunk = totalElems / nsub, rem = totalElems % nsub;
+  *elemOff = chunk * sub + min(sub, rem);
+  *elemCount = chunk + (sub < rem ? 1 : 0);
+}
+
+template <typename T>
+__global__ void LsaReduceAddBatchedKernel(
+    ncclWindow_t srcWin, size_t srcBase,
+    ncclWindow_t dstWin, size_t dstBase,
+    const int64_t* dstOff, const int64_t* nbytes,
+    const int* peerRanks, const int64_t* peerOffs,
+    int K, int maxPeers,
+    struct ncclDevComm devComm) {
+  const int k = blockIdx.x;
+  if (k >= K || maxPeers <= 0) return;
+  const size_t totalBytes = (size_t)nbytes[k];
+  if (totalBytes == 0) return;
+  const size_t totalElems = totalBytes / sizeof(T);
+  size_t elemOff = 0, elemCount = 0;
+  block_subrange_elem(totalElems, &elemOff, &elemCount);
+  if (elemCount == 0) return;
+
+  const size_t byteSubOff = elemOff * sizeof(T);
+  T* dstPtr = reinterpret_cast<T*>(
+      ncclGetLocalPointer(dstWin, dstBase + (size_t)dstOff[k] + byteSubOff));
+  const int baseIdx = k * maxPeers;
+
+  for (int pStart = 0; pStart < maxPeers; pStart += MAX_LSA_REDUCE_PEERS) {
+    const T* peerPtrs[MAX_LSA_REDUCE_PEERS];
+    int active = 0;
+    const int pEnd = min(maxPeers, pStart + MAX_LSA_REDUCE_PEERS);
+    for (int p = pStart; p < pEnd; ++p) {
+      const int peer = peerRanks[baseIdx + p];
+      if (peer < 0) continue;
+      if (!peer_is_lsa(devComm, peer)) continue;
+      peerPtrs[active++] = reinterpret_cast<const T*>(
+          ncclGetPeerPointer(srcWin,
+                             srcBase + (size_t)peerOffs[baseIdx + p] + byteSubOff,
+                             ncclTeamWorld(devComm), peer));
+    }
+    if (active == 0) continue;
+    for (size_t i = threadIdx.x; i < elemCount; i += blockDim.x) {
+      float acc = lsa_load_f32<T>(dstPtr[i]);
+      #pragma unroll
+      for (int a = 0; a < MAX_LSA_REDUCE_PEERS; ++a) {
+        if (a < active) {
+          acc += lsa_load_f32<T>(peerPtrs[a][i]);
+        }
+      }
+      dstPtr[i] = lsa_store_from_f32<T>(acc);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // World fence
 //
 // ncclSignal posts to a GIN connection, and connections only exist for peers this rank reaches
@@ -1226,6 +1331,59 @@ void put_batched(torch::Tensor src_buffer, torch::Tensor dst_buffer,
       (int)K, enableLsa ? 1 : 0, enableTma ? 1 : 0, g_state.devComm);
 }
 
+void lsa_reduce_add_batched(torch::Tensor src_buffer, torch::Tensor dst_buffer,
+                            torch::Tensor dst_off, torch::Tensor nbytes,
+                            torch::Tensor peer_ranks, torch::Tensor peer_offs,
+                            int64_t K, int64_t max_peers, int64_t dtype_code,
+                            int64_t blocks_per_desc,
+                            c10::optional<c10::cuda::CUDAStream> stream_opt) {
+  if (!g_state.initialized)
+    throw std::runtime_error("nccl_gin not initialized");
+  if (!g_state.hasDevComm)
+    throw std::runtime_error("DevComm not created");
+  if (K <= 0 || max_peers <= 0) return;
+  if (g_state.devComm.lsaSize <= 1) return;
+
+  check_desc(dst_off, torch::kInt64, K, "dst_off");
+  check_desc(nbytes, torch::kInt64, K, "nbytes");
+  check_desc(peer_ranks, torch::kInt32, K * max_peers, "peer_ranks");
+  check_desc(peer_offs, torch::kInt64, K * max_peers, "peer_offs");
+
+  ncclWindow_t srcWin = lookup_window(src_buffer);
+  ncclWindow_t dstWin = lookup_window(dst_buffer);
+  size_t srcBase = reinterpret_cast<uintptr_t>(src_buffer.data_ptr()) - get_window_base(srcWin);
+  size_t dstBase = reinterpret_cast<uintptr_t>(dst_buffer.data_ptr()) - get_window_base(dstWin);
+
+  cudaStream_t cuda_stream = stream_opt.has_value()
+                                 ? stream_opt->stream()
+                                 : at::cuda::getCurrentCUDAStream().stream();
+
+  int nblk = blocks_per_desc > 0 ? (int)blocks_per_desc : 1;
+  dim3 grid((unsigned)K, (unsigned)nblk);
+  if (dtype_code == 0) {
+    LsaReduceAddBatchedKernel<float><<<grid, 256, 0, cuda_stream>>>(
+        srcWin, srcBase, dstWin, dstBase,
+        dst_off.data_ptr<int64_t>(), nbytes.data_ptr<int64_t>(),
+        peer_ranks.data_ptr<int>(), peer_offs.data_ptr<int64_t>(),
+        (int)K, (int)max_peers, g_state.devComm);
+  } else if (dtype_code == 1) {
+    LsaReduceAddBatchedKernel<__nv_bfloat16><<<grid, 256, 0, cuda_stream>>>(
+        srcWin, srcBase, dstWin, dstBase,
+        dst_off.data_ptr<int64_t>(), nbytes.data_ptr<int64_t>(),
+        peer_ranks.data_ptr<int>(), peer_offs.data_ptr<int64_t>(),
+        (int)K, (int)max_peers, g_state.devComm);
+  } else if (dtype_code == 2) {
+    LsaReduceAddBatchedKernel<__half><<<grid, 256, 0, cuda_stream>>>(
+        srcWin, srcBase, dstWin, dstBase,
+        dst_off.data_ptr<int64_t>(), nbytes.data_ptr<int64_t>(),
+        peer_ranks.data_ptr<int>(), peer_offs.data_ptr<int64_t>(),
+        (int)K, (int)max_peers, g_state.devComm);
+  } else {
+    throw std::runtime_error("Unsupported dtype_code for lsa_reduce_add_batched");
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void put_signal(torch::Tensor src_buffer, torch::Tensor dst_buffer,
                 int64_t src_offset, int64_t dst_offset,
                 int64_t num_bytes, int peer,
@@ -1397,6 +1555,14 @@ PYBIND11_MODULE(_nccl_gin_C, m) {
         py::arg("nbytes"), py::arg("peers"), py::arg("k"),
         py::arg("blocks_per_desc") = 1,
         py::arg("use_lsa") = true,
+        py::arg("stream") = py::none());
+  m.def("lsa_reduce_add_batched", &lsa_reduce_add_batched,
+        "Single-writer intra-node NVLink pull-reduce in FP32 registers over symmetric windows",
+        py::arg("src_buffer"), py::arg("dst_buffer"),
+        py::arg("dst_off"), py::arg("nbytes"),
+        py::arg("peer_ranks"), py::arg("peer_offs"),
+        py::arg("k"), py::arg("max_peers"), py::arg("dtype_code"),
+        py::arg("blocks_per_desc") = 1,
         py::arg("stream") = py::none());
   m.def("put_signal", &put_signal,
         "P2P put via host-side ncclPutSignal",

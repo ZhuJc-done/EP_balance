@@ -242,15 +242,23 @@ def _acquire_stacks(meta, main_w, dtype, device, cs):
 
     With ``cs`` non-None the replica transfer is enqueued on that side stream and the caller must
     ``wait_stream`` before reading the replica slots (that gap is where the weight-free Wgrad goes).
+    Transports that expose ``acquire_stacks`` (e.g. ``GinReplicaTransport``) return zero-copy views
+    directly backed by their symmetric ``slot`` window instead of allocating separate ``w_eff`` copies.
     """
     S = int(meta["n_slot"])
     main_of = {e: (main_w[2 * i], main_w[2 * i + 1]) for i, e in enumerate(meta["main_experts"])}
+    transport = meta["transport"]
+    acquire_fn = getattr(transport, "acquire_stacks", None)
+    if callable(acquire_fn):
+        if cs is not None:
+            cs.wait_stream(torch.cuda.current_stream())
+        return acquire_fn(meta, main_of, dtype, device, cs)
     w1_eff = torch.zeros((S, *meta["w1_eff_shape"]), dtype=dtype, device=device)
     w2_eff = torch.zeros((S, *meta["w2_eff_shape"]), dtype=dtype, device=device)
-    meta["transport"].fill_main_slots(meta, main_of, w1_eff, w2_eff, dtype, device)
+    transport.fill_main_slots(meta, main_of, w1_eff, w2_eff, dtype, device)
     if cs is not None:
         cs.wait_stream(torch.cuda.current_stream())
-    meta["transport"].materialize_replicas(meta, main_of, w1_eff, w2_eff, dtype, device, cs)
+    transport.materialize_replicas(meta, main_of, w1_eff, w2_eff, dtype, device, cs)
     return w1_eff, w2_eff
 
 

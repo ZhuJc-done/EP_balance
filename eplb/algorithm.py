@@ -257,6 +257,7 @@ def solve(
 
     # Stage 1: admit a cross-domain replica iff C6 holds, greedily by benefit, within slots
     if cfg.allow_cross_domain and M > 1:
+        rail = topo.rail_of_rank()
         cand_e, cand_d, cand_benefit = [], [], []
         for e in range(E):
             mde = int(main_dom[e].item())
@@ -285,8 +286,10 @@ def solve(
                 free = ranks_d[slot_used[ranks_d] < n_slot]
                 if free.numel() == 0:
                     continue
-                # least-loaded rank in the domain (argmax slack), tie by id
-                chosen_order = _lexsort_keys(slot_used[free], free)
+                # Prefer same-rail rank (1-hop RDMA with main(e)) whenever it has a free slot;
+                # fall back to least-loaded rank in the domain, tie by ascending rank id.
+                not_same_rail = (rail[free] != rail[main_rank[e]]).to(torch.int64)
+                chosen_order = _lexsort_keys(not_same_rail, slot_used[free], free)
                 chosen = int(free[chosen_order[0]].item())
                 x[e, chosen] = 1
                 slot_used[chosen] += 1
@@ -417,6 +420,7 @@ def _stage01_placement(loads: Loads, topo: Topology, spec: ProblemSpec, cfg: EPL
     slot_used = x.sum(dim=0).to(torch.int64)
 
     if cfg.allow_cross_domain and M > 1:
+        rail = topo.rail_of_rank()
         cand_e, cand_d, cand_benefit = [], [], []
         for e in range(E):
             mde = int(main_dom[e].item())
@@ -445,7 +449,8 @@ def _stage01_placement(loads: Loads, topo: Topology, spec: ProblemSpec, cfg: EPL
                 free = ranks_d[slot_used[ranks_d] < n_slot]
                 if free.numel() == 0:
                     continue
-                chosen_order = _lexsort_keys(slot_used[free], free)
+                not_same_rail = (rail[free] != rail[main_rank[e]]).to(torch.int64)
+                chosen_order = _lexsort_keys(not_same_rail, slot_used[free], free)
                 chosen = int(free[chosen_order[0]].item())
                 x[e, chosen] = 1
                 slot_used[chosen] += 1

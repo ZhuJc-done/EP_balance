@@ -34,6 +34,8 @@ __device__ __forceinline__ void atomic_add_i64(int64_t* address, int64_t value) 
 __global__ void stage1_admit_kernel(
     int8_t* x,
     const int64_t* dom,
+    const int64_t* main_rank,
+    const int64_t* rail,
     const int64_t* candidate_expert,
     const int64_t* candidate_domain,
     const int64_t* candidate_valid,
@@ -51,6 +53,8 @@ __global__ void stage1_admit_kernel(
 
   // One warp owns one topology domain. Domain-local slot states are disjoint,
   // so admissions commute across blocks while remaining ordered within a domain.
+  // Within each domain, prefer the same-rail rank as main(expert) so the domain's
+  // cross-node leader uses 1-hop rail-local RDMA whenever it has a free slot.
   for (int index = 0; index < num_experts; ++index) {
     const int64_t c = candidate_begin + index;
     if (candidate_valid[c] == 0) {
@@ -59,8 +63,10 @@ __global__ void stage1_admit_kernel(
     }
     const int expert = static_cast<int>(candidate_expert[c]);
     const int64_t domain = candidate_domain[c];
+    const int64_t target_rail = rail[main_rank[expert]];
     bool local_present = false;
     int local_target = -1;
+    int local_same_rail = 0;
     int64_t local_slots = std::numeric_limits<int64_t>::max();
 
     for (int rank = lane; rank < num_ranks; rank += kWarpSize) {
@@ -71,12 +77,19 @@ __global__ void stage1_admit_kernel(
         local_present = true;
       }
       const int64_t used = slot_used[rank];
-      if (used < num_slots &&
-          (used < local_slots ||
-           (used == local_slots &&
-            (local_target < 0 || rank < local_target)))) {
-        local_target = rank;
-        local_slots = used;
+      if (used < num_slots) {
+        const int same_rail = (rail[rank] == target_rail) ? 1 : 0;
+        const bool better =
+            local_target < 0 ||
+            same_rail > local_same_rail ||
+            (same_rail == local_same_rail &&
+             (used < local_slots ||
+              (used == local_slots && rank < local_target)));
+        if (better) {
+          local_target = rank;
+          local_same_rail = same_rail;
+          local_slots = used;
+        }
       }
     }
 
@@ -85,14 +98,20 @@ __global__ void stage1_admit_kernel(
     for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
       const int other_target =
           __shfl_down_sync(kFullWarpMask, local_target, offset);
+      const int other_same_rail =
+          __shfl_down_sync(kFullWarpMask, local_same_rail, offset);
       const auto other_slots = static_cast<int64_t>(__shfl_down_sync(
           kFullWarpMask,
           static_cast<unsigned long long>(local_slots),
           offset));
       if (lane < offset && other_target >= 0 &&
-          (local_target < 0 || other_slots < local_slots ||
-           (other_slots == local_slots && other_target < local_target))) {
+          (local_target < 0 ||
+           other_same_rail > local_same_rail ||
+           (other_same_rail == local_same_rail &&
+            (other_slots < local_slots ||
+             (other_slots == local_slots && other_target < local_target))))) {
         local_target = other_target;
+        local_same_rail = other_same_rail;
         local_slots = other_slots;
       }
     }
@@ -694,6 +713,8 @@ void fast_solve_cuda(
     torch::Tensor x,
     torch::Tensor cost,
     torch::Tensor dom,
+    torch::Tensor main_rank,
+    torch::Tensor rail,
     torch::Tensor q,
     torch::Tensor expert_rank_load,
     torch::Tensor candidate_expert,
@@ -714,6 +735,8 @@ void fast_solve_cuda(
   check_cuda_contiguous(x, "x");
   check_cuda_contiguous(cost, "cost");
   check_cuda_contiguous(dom, "dom");
+  check_cuda_contiguous(main_rank, "main_rank");
+  check_cuda_contiguous(rail, "rail");
   check_cuda_contiguous(q, "q");
   check_cuda_contiguous(expert_rank_load, "expert_rank_load");
   check_cuda_contiguous(candidate_expert, "candidate_expert");
@@ -726,6 +749,8 @@ void fast_solve_cuda(
 
   TORCH_CHECK(omega.scalar_type() == torch::kInt64, "omega must be int64");
   TORCH_CHECK(x.scalar_type() == torch::kInt8, "x must be int8");
+  TORCH_CHECK(main_rank.scalar_type() == torch::kInt64, "main_rank must be int64");
+  TORCH_CHECK(rail.scalar_type() == torch::kInt64, "rail must be int64");
   TORCH_CHECK(q.scalar_type() == torch::kInt64, "q must be int64");
   TORCH_CHECK(stuck.scalar_type() == torch::kUInt8, "stuck must be uint8");
   TORCH_CHECK(
@@ -740,6 +765,8 @@ void fast_solve_cuda(
   const int num_experts = static_cast<int>(omega.size(1));
   TORCH_CHECK(num_ranks > 0 && num_ranks <= 1024, "fast CUDA solver requires 1 <= R <= 1024");
   TORCH_CHECK(num_experts > 0, "fast CUDA solver requires E > 0");
+  TORCH_CHECK(main_rank.numel() == num_experts, "main_rank length mismatch");
+  TORCH_CHECK(rail.numel() == num_ranks, "rail length mismatch");
   TORCH_CHECK(
       num_domains > 0 && num_domains <= num_ranks,
       "fast CUDA solver requires 1 <= num_domains <= R");
@@ -761,6 +788,8 @@ void fast_solve_cuda(
     stage1_admit_kernel<<<static_cast<int>(num_domains), kWarpSize, 0, stream>>>(
         x.data_ptr<int8_t>(),
         dom.data_ptr<int64_t>(),
+        main_rank.data_ptr<int64_t>(),
+        rail.data_ptr<int64_t>(),
         candidate_expert.data_ptr<int64_t>(),
         candidate_domain.data_ptr<int64_t>(),
         candidate_valid.data_ptr<int64_t>(),

@@ -46,6 +46,19 @@ class Topology:
         """Sorted int64 tensor of rank ids belonging to domain ``d``."""
         return torch.nonzero(self.domain_of_rank == d, as_tuple=False).flatten()
 
+    def rail_of_rank(self) -> torch.Tensor:
+        """Per-rank intra-domain rail index (0..domain_size-1), computed sync-free on device."""
+        R = self.num_ranks
+        dom = self.domain_of_rank
+        if R == 0:
+            return torch.empty(0, device=dom.device, dtype=torch.int64)
+        idx = torch.arange(R, device=dom.device, dtype=torch.int64)
+        same_dom_earlier = (
+            (dom.unsqueeze(1) == dom.unsqueeze(0))
+            & (idx.unsqueeze(0) < idx.unsqueeze(1))
+        )
+        return same_dom_earlier.sum(dim=1).to(torch.int64)
+
     def validate(self) -> None:
         R = self.num_ranks
         if self.cost.shape != (R, R):

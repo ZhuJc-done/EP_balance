@@ -455,3 +455,54 @@ def test_replica_schedule_device_math():
     assert peers.tolist() == [1, -1, -1]          # only slot 0 (expert2 on rank1) is a remote get
     assert ls.tolist() == [0, 0, 0]               # local_slot(e2)=0, local_slot(e0)=0
     assert is_local.tolist() == [False, True, False]  # slot 1 (expert0) filled by on-device gather
+
+
+def test_hierarchical_schedule_rail_leader_and_compact_scratch():
+    """CPU check of two-level rail-aware leader relay and (M-1)*home_cap scratch indexing.
+
+    2 nodes x 2 GPUs/node (world=4, domain_size=2, M=2, remote_domains=1).
+    Expert 0 is main on rank 0 (Node 0, Rail 0). Suppose Node 1 hosts expert 0 on BOTH
+    rank 2 (Node 1, Rail 0 -> same-rail leader) and rank 3 (Node 1, Rail 1 -> follower),
+    and Node 0 also hosts an intra-node replica on rank 1.
+    """
+    from eplb.integration.gin_weights import _hierarchical_schedule
+
+    E, R, D, S = 4, 4, 2, 3
+    main_dev = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    local_slot_dev = torch.tensor([0, 0, 0, 0], dtype=torch.int64)
+    # x[e, r]: mains on diagonal + expert 0 replicated on ranks 1, 2, 3
+    plan_x = torch.eye(E, dtype=torch.int8)
+    plan_x[0, 1] = 1
+    plan_x[0, 2] = 1
+    plan_x[0, 3] = 1
+
+    # Rank 2 (Node 1, Rail 0): holds [expert 0 (slot 0), expert 2 (slot 1), empty (slot 2)]
+    s2 = _hierarchical_schedule(
+        plan_x, torch.tensor([0, 2, -1], dtype=torch.int64),
+        main_dev, local_slot_dev, my_rank=2, world=R, domain_size=D,
+    )
+    assert bool(s2["is_remote_leader"][0])
+    assert s2["f1_peers"].tolist() == [0, -1, -1]     # pulls expert 0 from rank 0 (same rail!)
+    assert s2["f2_peers"].tolist() == [-1, -1, -1]    # leader does not run Phase F2
+    assert s2["b1_peer_ranks"][0].tolist() == [-1, 3] # pulls follower rank 3 over NVLink
+    assert s2["b2_peers"].tolist() == [0, -1, -1]     # pushes 1 aggregated grad to rank 0
+    assert s2["b2_dst_row"][0].item() == 0            # compact row 0 in (M-1)*home_cap scratch
+
+    # Rank 3 (Node 1, Rail 1): follower for expert 0 -> zero RDMA in both FWD and BWD!
+    s3 = _hierarchical_schedule(
+        plan_x, torch.tensor([0, 3, -1], dtype=torch.int64),
+        main_dev, local_slot_dev, my_rank=3, world=R, domain_size=D,
+    )
+    assert bool(s3["is_remote_follower"][0])
+    assert s3["f1_peers"].tolist() == [-1, -1, -1]    # NO cross-node RDMA pull!
+    assert s3["f2_peers"].tolist() == [2, -1, -1]     # NVLink copy from same-node leader rank 2
+    assert s3["b2_peers"].tolist() == [-1, -1, -1]    # NO cross-node RDMA push!
+
+    # Rank 0 (Node 0, main of expert 0): intra-node pull-reduce from rank 1 + 1 remote domain mask
+    s0 = _hierarchical_schedule(
+        plan_x, torch.tensor([0, -1, -1], dtype=torch.int64),
+        main_dev, local_slot_dev, my_rank=0, world=R, domain_size=D,
+    )
+    assert s0["b1_peer_ranks"][0].tolist() == [-1, 1]  # pulls same-node replica rank 1 over NVLink
+    assert s0["has_remote_dom"][0].tolist() == [True]  # Node 1 replicated expert 0
+    assert s0["has_remote_dom"][1].tolist() == [False]

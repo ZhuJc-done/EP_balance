@@ -320,6 +320,47 @@ def put_batched(
             int(k), int(blocks_per_desc), bool(use_lsa), stream_opt))
 
 
+def lsa_reduce_add_batched(
+    src_buffer: torch.Tensor,
+    dst_buffer: torch.Tensor,
+    dst_off: torch.Tensor,
+    nbytes: torch.Tensor,
+    peer_ranks: torch.Tensor,
+    peer_offs: torch.Tensor,
+    dtype: torch.dtype,
+    k: Optional[int] = None,
+    max_peers: Optional[int] = None,
+    blocks_per_desc: int = 1,
+    stream: Optional[torch.cuda.Stream] = None,
+):
+    """Single-writer intra-node NVLink pull-reduce into local ``dst_buffer``.
+
+    For each descriptor ``i`` in ``[0, k)``, reads up to ``max_peers`` intra-node peer slots from
+    ``src_buffer`` over NVLink, accumulates them into ``dst_buffer[dst_off[i]:]`` in FP32 registers,
+    and writes back once. Entries with ``peer_ranks[i, p] < 0`` are skipped on device (no D2H).
+    """
+    _ensure_loaded()
+    if dtype == torch.float32:
+        dtype_code = 0
+    elif dtype == torch.bfloat16:
+        dtype_code = 1
+    elif dtype == torch.float16:
+        dtype_code = 2
+    else:
+        raise TypeError(f"lsa_reduce_add_batched supports fp32/bf16/fp16, got {dtype}")
+    if k is None:
+        k = int(dst_off.numel())
+    if max_peers is None:
+        max_peers = int(peer_ranks.shape[-1]) if peer_ranks.ndim >= 2 else 1
+    peer_ranks_flat = peer_ranks.contiguous().view(-1)
+    peer_offs_flat = peer_offs.contiguous().view(-1)
+    return _run_with_stream(
+        stream,
+        lambda stream_opt: _C.lsa_reduce_add_batched(
+            src_buffer, dst_buffer, dst_off, nbytes, peer_ranks_flat, peer_offs_flat,
+            int(k), int(max_peers), int(dtype_code), int(blocks_per_desc), stream_opt))
+
+
 def put_signal(
     src_buffer: torch.Tensor,
     dst_buffer: torch.Tensor,

@@ -77,7 +77,8 @@ def solve_cuda(loads, topo, spec, cfg) -> Plan:
     omega = loads.omega.to(torch.int64).contiguous()
     dom = topo.domain_of_rank.to(torch.int64).contiguous()
     cost = topo.cost.to(torch.int64).contiguous()
-    main_rank = spec.main_rank.to(torch.int64)
+    main_rank = spec.main_rank.to(torch.int64).contiguous()
+    rail = topo.rail_of_rank().to(torch.int64).contiguous()
 
     x = torch.zeros((experts, ranks), dtype=torch.int8, device=device)
     x.scatter_(1, main_rank.view(experts, 1), 1)
@@ -99,6 +100,8 @@ def solve_cuda(loads, topo, spec, cfg) -> Plan:
         x,
         cost,
         dom,
+        main_rank,
+        rail,
         q,
         expert_rank_load,
         candidate_expert,
