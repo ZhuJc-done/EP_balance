@@ -255,6 +255,8 @@ class _ManualExpertPipeline(torch.autograd.Function):
                 x_ext = recv_tokens.new_zeros((overflow + 1, H))
                 x_ext.index_copy_(0, flat, recv_tokens[order])
                 x = x_ext[:overflow].view(n_slot, cap, H)
+            recv_pl[k] = None
+            del rp, recv_tokens
             with profiling.record("apply/expert_gemm", time_it=True, device=device):
                 h_pre = ragged_mm(x, w1_eff, offs)
                 y_out = ragged_mm(_activation(meta, h_pre), w2_eff, offs)
@@ -363,6 +365,7 @@ class _ManualExpertPipeline(torch.autograd.Function):
                 g_ext = gy[k].new_zeros((overflow + 1, H))
                 g_ext.index_add_(0, flat, gy[k].index_select(0, order))
                 g = g_ext[:overflow].view(n_slot, cap, H)
+            gy[k] = None
 
             # --- Phase A: Dgrad chain (only phase reading replica weights in r.slot) ---
             if k == 0:

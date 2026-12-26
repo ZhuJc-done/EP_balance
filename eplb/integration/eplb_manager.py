@@ -880,14 +880,23 @@ def _moe_forward_two_chunks(
     ms = torch.cuda.current_stream(device) if device.type == "cuda" else None
     on_cuda = cs is not None
 
-    # ---- per-chunk static prep (cheap, on the default stream) ----------------------------------
-    chunk_units = torch.chunk(torch.arange(U, device=device), num_chunks)
+    # ---- per-chunk balanced static prep (cheap, on the default stream) -------------------------
+    # ``assign_physical`` assigns replica quotas contiguously in token order, so a contiguous
+    # ``torch.chunk`` would dump 100% of a hot expert's tokens onto lower-id replicas in chunk 0
+    # and higher-id replicas in chunk 1 (2x per-chunk straggler skew). Sorting once by ``phys_id``
+    # (= dst_rank * n_slot + slot) and striding ``[c::num_chunks]`` keeps every chunk already sorted
+    # by ``dst_rank`` while guaranteeing each (src, dst) count differs by at most 1 across chunks.
+    perm_all = torch.argsort(phys_id, stable=True)
+    chunk_units = [perm_all[c::num_chunks] for c in range(num_chunks)]
+    chunk_max_recv_rows = (
+        min(int(max_recv_rows), (int(max_recv_rows) + num_chunks - 1) // num_chunks + int(R))
+        if max_recv_rows is not None
+        else None
+    )
     prep: List[Dict[str, torch.Tensor]] = []
     elastic = adapter.uses_padded_layout()
-    for idx in chunk_units:
-        dst_c = dst_rank.index_select(0, idx)
-        perm_c = torch.argsort(dst_c, stable=True)
-        idx_p = idx.index_select(0, perm_c)                              # unit ids in send (by-dst) order
+    for idx_p in chunk_units:
+        dst_c = dst_rank.index_select(0, idx_p)
         sent_c = _fixed_bincount(dst_c, R)                               # [R] tokens sent to each dst
         utok_c = unit_token_idx.index_select(0, idx_p)                   # [Uc] owning token of each sent unit
         prob_c = unit_prob.index_select(0, idx_p)                        # [Uc] gate weight
@@ -930,7 +939,7 @@ def _moe_forward_two_chunks(
             [p["route"] for p in prep],
             [p["dispatch_bytes"] for p in prep], [p["combine_bytes"] for p in prep],
             adapter=adapter, group=group, cap=cap, n_slot=n_slot, H=H, pad_cols=pad_cols,
-            my_rank=my_rank, max_recv_rows=max_recv_rows, backward_timer=backward_timer,
+            my_rank=my_rank, max_recv_rows=chunk_max_recv_rows, backward_timer=backward_timer,
         )
         return block.prefetch_on_backward_of(
             _scatter_to_tokens(comb, prep, tokens.shape[0], H, device, keepalive=None)
@@ -982,12 +991,12 @@ def _moe_forward_two_chunks(
             )
         if experts is not None:
             y_k = experts.chunk(
-                recv_tokens_k, recv_slot_k, group_sizes_k, cap, valid_k, max_recv_rows
+                recv_tokens_k, recv_slot_k, group_sizes_k, cap, valid_k, chunk_max_recv_rows
             )
         else:
             y_k = grouped_expert_mlp(
                 recv_tokens_k, recv_slot_k, group_sizes_k, w_stacked, batched_mlp_fn, cap,
-                valid_mask=valid_k, grouped_mlp_fn=grouped_mlp_fn, max_recv_rows=max_recv_rows,
+                valid_mask=valid_k, grouped_mlp_fn=grouped_mlp_fn, max_recv_rows=chunk_max_recv_rows,
             )
         if on_cuda:
             comp_evt = torch.cuda.Event()

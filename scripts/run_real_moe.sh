@@ -2,7 +2,17 @@
 # Real-model launcher: train a supported open-MoE recipe on real data, multi-node, EPLB_MODE off|observe|apply.
 set -euo pipefail
 
-export CUDA_DEVICE_MAX_CONNECTIONS=1
+# Multi-stream MoE pipelines (compute/token-comm/GIN-weight) need >1 hardware queue when TP=1;
+# CUDA_DEVICE_MAX_CONNECTIONS=1 serializes all 3 streams into one HW queue and kills 2-chunk overlap.
+if [[ -z "${CUDA_DEVICE_MAX_CONNECTIONS:-}" ]]; then
+  if [[ "${TP:-2}" -gt 1 ]]; then
+    export CUDA_DEVICE_MAX_CONNECTIONS=1
+  else
+    export CUDA_DEVICE_MAX_CONNECTIONS=8
+  fi
+else
+  export CUDA_DEVICE_MAX_CONNECTIONS
+fi
 
 # Pin runtime and JIT linkage to the validated NCCL build before Python starts.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
