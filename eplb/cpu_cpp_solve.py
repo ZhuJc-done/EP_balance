@@ -115,15 +115,23 @@ extern "C" int64_t cpu_fast_solve(
 
     for (int d = 0; d < M && max_stage2_iters > 0; ++d) {
         std::vector<int> dranks;
-        for (int r = 0; r < R; ++r) if (dom[r] == d) dranks.push_back(r);
+        int64_t dom_sum = 0;
+        for (int r = 0; r < R; ++r) {
+            if (dom[r] == d) {
+                dranks.push_back(r);
+                dom_sum += load[r];
+            }
+        }
         std::vector<uint8_t> stuck(dranks.size(), 0);
         for (int it = 0; it < max_stage2_iters; ++it) {
-            int bi = -1, br = -1; int64_t bl = -1;
+            int bi = -1, br = -1; int64_t bl = -1, dom_max = 0;
             for (size_t i = 0; i < dranks.size(); ++i) {
-                if (stuck[i]) continue;
                 int r = dranks[i];
+                if (load[r] > dom_max) dom_max = load[r];
+                if (stuck[i]) continue;
                 if (load[r] > bl || (load[r] == bl && r < br)) { bi = (int)i; br = r; bl = load[r]; }
             }
+            if (dom_sum > 0 && 1000 * (int64_t)dranks.size() * dom_max < 1050 * dom_sum) break;
             if (br < 0 || bl <= 0) break;
             int64_t best_delta = 0, best_tload = 0, best_cost = 0;
             int best_e = -1, best_t = -1;

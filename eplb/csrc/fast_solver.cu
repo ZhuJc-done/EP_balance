@@ -311,13 +311,15 @@ __global__ void parallel_stage2_kernel(
     int64_t num_slots,
     int max_iterations,
     int stagnation_patience,
-    int64_t quota_floor) {
+    int64_t quota_floor,
+    int64_t imbalance_threshold_milli) {
   __shared__ Candidate warp_candidates[kMaxWarps];
   __shared__ int domain_ranks[kMaxStage2Threads];
   __shared__ int64_t domain_rank_load[kMaxStage2Threads];
   __shared__ int64_t domain_slot_used[kMaxStage2Threads];
   __shared__ uint8_t domain_stuck[kMaxStage2Threads];
   __shared__ int domain_rank_count;
+  __shared__ int64_t domain_load_sum;
   __shared__ int busiest_index;
   __shared__ int busiest_rank;
   __shared__ int64_t busiest_load;
@@ -335,11 +337,13 @@ __global__ void parallel_stage2_kernel(
   const int64_t domain_id = static_cast<int64_t>(blockIdx.x);
   if (tid == 0) {
     domain_rank_count = 0;
+    domain_load_sum = 0;
     for (int rank = 0; rank < num_ranks; ++rank) {
       if (dom[rank] == domain_id) {
         const int index = domain_rank_count++;
         domain_ranks[index] = rank;
         domain_rank_load[index] = rank_load[rank];
+        domain_load_sum += rank_load[rank];
         domain_slot_used[index] = slot_used[rank];
         domain_stuck[index] = EnableGlobalStop ? stuck[rank] : 0;
       }
@@ -359,9 +363,7 @@ __global__ void parallel_stage2_kernel(
       for (int index = 0; index < domain_rank_count; ++index) {
         const int rank = domain_ranks[index];
         const int64_t load = domain_rank_load[index];
-        if (EnableGlobalStop) {
-          domain_theta = max_i64(domain_theta, load);
-        }
+        domain_theta = max_i64(domain_theta, load);
         if (domain_stuck[index] == 0 &&
             (load > busiest_load ||
              (load == busiest_load && rank < busiest_rank))) {
@@ -381,7 +383,13 @@ __global__ void parallel_stage2_kernel(
           ++stagnant_iterations;
         }
       }
+      const bool balanced_enough =
+          imbalance_threshold_milli > 1000 &&
+          domain_load_sum > 0 &&
+          (1000 * static_cast<int64_t>(domain_rank_count) * domain_theta) <
+              (imbalance_threshold_milli * domain_load_sum);
       finished =
+          balanced_enough ||
           (EnableGlobalStop &&
            stagnant_iterations >= stagnation_patience) ||
           busiest_rank < 0 ||
@@ -732,7 +740,8 @@ void fast_solve_cuda(
     int64_t stage2_stagnation_patience,
     bool stage2_patience_all_scales,
     int64_t quota_floor,
-    bool allow_cross_domain) {
+    bool allow_cross_domain,
+    int64_t stage2_imbalance_threshold_milli = 1050) {
   check_cuda_contiguous(omega, "omega");
   check_cuda_contiguous(x, "x");
   check_cuda_contiguous(cost, "cost");
@@ -855,7 +864,8 @@ void fast_solve_cuda(
             num_slots,
             iterations,
             static_cast<int>(stage2_stagnation_patience),
-            quota_floor);
+            quota_floor,
+            stage2_imbalance_threshold_milli);
       };
 
       // The first repair round can sharply reduce theta after Update Routing, so it
@@ -900,7 +910,8 @@ void fast_solve_cuda(
           num_slots,
           static_cast<int>(max_stage2_iterations),
           static_cast<int>(stage2_stagnation_patience),
-          quota_floor);
+          quota_floor,
+          stage2_imbalance_threshold_milli);
     }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -979,7 +990,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def(
       "fast_solve",
       &fast_solve_cuda,
-      "Parallel Scale-EPLB CUDA solver (CUDA)");
+      "Parallel Scale-EPLB CUDA solver (CUDA)",
+      py::arg("omega"),
+      py::arg("x"),
+      py::arg("cost"),
+      py::arg("dom"),
+      py::arg("main_rank"),
+      py::arg("rail"),
+      py::arg("q"),
+      py::arg("expert_rank_load"),
+      py::arg("candidate_expert"),
+      py::arg("candidate_domain"),
+      py::arg("candidate_valid"),
+      py::arg("slot_used"),
+      py::arg("rank_load"),
+      py::arg("stuck"),
+      py::arg("stage2_control"),
+      py::arg("num_domains"),
+      py::arg("num_slots"),
+      py::arg("max_stage2_iterations"),
+      py::arg("stage2_stagnation_patience"),
+      py::arg("stage2_patience_all_scales"),
+      py::arg("quota_floor"),
+      py::arg("allow_cross_domain"),
+      py::arg("stage2_imbalance_threshold_milli") = 1050);
   module.def(
       "fixed_routing",
       &fixed_routing_cuda,

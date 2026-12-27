@@ -17,6 +17,7 @@ class EPLBConfig:
     allow_cross_domain: bool = True  # if False, Stage 1 is skipped (single-domain runs)
     max_stage2_iters: int = 4096  # safety cap on replicas Stage 2 may add
     max_fast_stage2_iters: int = 64  # deterministic repair budget per topology domain
+    stage2_imbalance_threshold_milli: int = 1050  # stop Stage 2 when domain max/mean < tau (x1000)
     stage2_stagnation_patience: int = 8  # non-improving rounds in Stage 2 θ probes
     stage2_patience_all_scales: bool = False  # opt-in universal probe; disabled by default
     theta_bisect_iters: int = 24  # reserved for an explicit θ-bisection variant
@@ -36,6 +37,8 @@ class EPLBConfig:
                 raise ValueError(f"EPLBConfig.{name} must be a positive integer")
         if int(self.max_fast_stage2_iters) < 0:
             raise ValueError("EPLBConfig.max_fast_stage2_iters must be non-negative")
+        if int(self.stage2_imbalance_threshold_milli) < 1000:
+            raise ValueError("EPLBConfig.stage2_imbalance_threshold_milli must be >= 1000")
 
     @property
     def eta(self) -> float:

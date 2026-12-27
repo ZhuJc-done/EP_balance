@@ -341,6 +341,20 @@ def solve(
         r_star = int(bottleneck_ranks.min().item())
         d_star = int(dom[r_star].item())
 
+        # Exact integer early-stopping check: stop refining domain d_star once
+        # its local rank imbalance L_max,d / mean(L_d) < tau (default tau = 1.05).
+        imbal_milli = int(cfg.stage2_imbalance_threshold_milli)
+        if imbal_milli > 1000:
+            dom_mask = dom == d_star
+            dom_loads = load[dom_mask]
+            dom_sum = int(dom_loads.sum().item())
+            dom_max = int(dom_loads.max().item())
+            if dom_sum > 0 and 1000 * int(dom_loads.numel()) * dom_max < imbal_milli * dom_sum:
+                stuck[dom_mask] = True
+                if bool(torch.all(stuck).item()):
+                    break
+                continue
+
         # Search every (expert, target) pair.  Existing replicas are free to
         # reuse; a new replica is legal only where a slot remains.  floor(gap/2)
         # prevents a one-token load gap from oscillating between two ranks.

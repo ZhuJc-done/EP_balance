@@ -204,9 +204,11 @@ def model_provider(
             "0", "false", "no", "off",
         )
         max_stage2_iters = int(os.environ.get("EPLB_MAX_STAGE2_ITERS", "64"))
+        stage2_imbal_milli = int(os.environ.get("EPLB_STAGE2_IMBAL_MILLI", "1050"))
         eplb_cfg = EPLBConfig(
             allow_cross_domain=allow_cross_domain,
             max_fast_stage2_iters=max_stage2_iters,
+            stage2_imbalance_threshold_milli=stage2_imbal_milli,
         )
         solver_name = os.environ.get("EPLB_PLAN_SOLVER", "scale")
         if rank0 and (flat_topo or not allow_cross_domain or max_stage2_iters != 64):

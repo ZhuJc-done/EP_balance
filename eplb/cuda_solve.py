@@ -118,6 +118,7 @@ def solve_cuda(loads, topo, spec, cfg) -> Plan:
         bool(cfg.stage2_patience_all_scales),
         int(cfg.u_min),
         bool(cfg.allow_cross_domain),
+        int(cfg.stage2_imbalance_threshold_milli),
     )
     return Plan(x=x, q=q, theta=rank_load.max())
 
